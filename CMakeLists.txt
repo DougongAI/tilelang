@@ -235,11 +235,30 @@ if(USE_Z3 AND USE_PYPI_Z3)
 endif()
 
 # Include tvm after configs have been populated
-add_subdirectory(${TVM_SOURCE} tvm EXCLUDE_FROM_ALL)
+if(TVM_BUILD_FROM_SOURCE)
+  add_subdirectory(${TVM_SOURCE} tvm EXCLUDE_FROM_ALL)
+  # Resolve compile warnings in tvm
+  add_compile_definitions(DMLC_USE_LOGGING_LIBRARY=<tvm/runtime/logging.h>)
+else()
+  # Use prebuilt TVM libraries
+  message(STATUS "Using prebuilt TVM libraries from ${TVM_ROOT}/build")
+  
+  # Create imported targets for prebuilt TVM
+  # Note: libtvm.so and libtvm_runtime.so are in build/, not build/lib/
+  add_library(tvm SHARED IMPORTED)
+  set_target_properties(tvm PROPERTIES
+    IMPORTED_LOCATION ${TVM_ROOT}/build/libtvm.so
+    INTERFACE_INCLUDE_DIRECTORIES "${TVM_INCLUDES}"
+  )
+  
+  add_library(tvm_runtime SHARED IMPORTED)
+  set_target_properties(tvm_runtime PROPERTIES
+    IMPORTED_LOCATION ${TVM_ROOT}/build/libtvm_runtime.so
+    INTERFACE_INCLUDE_DIRECTORIES "${TVM_INCLUDES}"
+  )
+endif()
 
-# Resolve compile warnings in tvm
-add_compile_definitions(DMLC_USE_LOGGING_LIBRARY=<tvm/runtime/logging.h>)
-
+# Create TileLang object library
 add_library(tilelang_objs OBJECT ${TILE_LANG_SRCS})
 
 # Set debug mode compile definitions
@@ -251,10 +270,29 @@ endif()
 
 target_include_directories(tilelang_objs PRIVATE ${TILE_LANG_INCLUDES})
 
+# Create TileLang shared libraries
 add_library(tilelang SHARED $<TARGET_OBJECTS:tilelang_objs>)
 add_library(tilelang_module SHARED $<TARGET_OBJECTS:tilelang_objs>)
-target_link_libraries(tilelang PUBLIC tvm_runtime tvm)
-target_link_libraries(tilelang_module PUBLIC tvm)
+
+# Link libraries based on whether using prebuilt or source-built TVM
+if(TVM_BUILD_FROM_SOURCE)
+  target_link_libraries(tilelang PUBLIC tvm_runtime tvm)
+  target_link_libraries(tilelang_module PUBLIC tvm)
+else()
+  # Link against prebuilt TVM libraries
+  # Use absolute paths to TVM libraries (libtvm.so and libtvm_runtime.so are in build/)
+  target_link_libraries(tilelang PUBLIC ${TVM_ROOT}/build/libtvm_runtime.so ${TVM_ROOT}/build/libtvm.so)
+  target_link_libraries(tilelang_module PUBLIC ${TVM_ROOT}/build/libtvm.so)
+  
+  # Add tvm_ffi if available (usually in build/lib/)
+  if(EXISTS ${TVM_ROOT}/build/lib/libtvm_ffi.so)
+    target_link_libraries(tilelang PUBLIC ${TVM_ROOT}/build/lib/libtvm_ffi.so)
+    target_link_libraries(tilelang_module PUBLIC ${TVM_ROOT}/build/lib/libtvm_ffi.so)
+  elseif(EXISTS ${TVM_ROOT}/build/libtvm_ffi.so)
+    target_link_libraries(tilelang PUBLIC ${TVM_ROOT}/build/libtvm_ffi.so)
+    target_link_libraries(tilelang_module PUBLIC ${TVM_ROOT}/build/libtvm_ffi.so)
+  endif()
+endif()
 
 # Place dev build outputs under build/lib for consistency
 set_target_properties(tilelang PROPERTIES
@@ -301,7 +339,7 @@ install(TARGETS tilelang_cython_wrapper
         ARCHIVE DESTINATION tilelang/lib)
 
 # add python z3 lib path to rpath for running tests and dev in current folder
-if(USE_Z3 AND USE_PYPI_Z3)
+if(USE_Z3 AND USE_PYPI_Z3 AND TVM_BUILD_FROM_SOURCE)
   set_property(TARGET tvm APPEND PROPERTY BUILD_RPATH ${Python3_SITELIB}/z3/lib)
   set_property(TARGET tvm APPEND PROPERTY BUILD_RPATH ${Python3_SITELIB}/z3/bin)
 endif()
@@ -320,13 +358,47 @@ elseif(UNIX)
   endif()
 endif()
 
-# let libtilelang to search tvm/tvm_runtime in same dir
-set_target_properties(tilelang        PROPERTIES INSTALL_RPATH "${TILELANG_INSTALL_RPATH}")
-set_target_properties(tilelang_module PROPERTIES INSTALL_RPATH "${TILELANG_INSTALL_RPATH}")
-set_target_properties(tvm             PROPERTIES INSTALL_RPATH "${TILELANG_INSTALL_RPATH}")
-set_target_properties(tvm_runtime     PROPERTIES INSTALL_RPATH "${TILELANG_INSTALL_RPATH}")
+# If using prebuilt TVM, use absolute paths in RPATH for better reliability
+if(NOT TVM_BUILD_FROM_SOURCE AND DEFINED TVM_ROOT)
+  if(APPLE)
+    set(TILELANG_INSTALL_RPATH "${TVM_ROOT}/build;${TVM_ROOT}/build/lib")
+  else()
+    set(TILELANG_INSTALL_RPATH "${TVM_ROOT}/build:${TVM_ROOT}/build/lib")
+  endif()
+  # Also add relative paths for tvm_ffi and z3 if needed
+  if(APPLE)
+    string(APPEND TILELANG_INSTALL_RPATH ";@loader_path/../../tvm_ffi/lib")
+  else()
+    string(APPEND TILELANG_INSTALL_RPATH ":\$ORIGIN/../../tvm_ffi/lib")
+  endif()
+  if(USE_Z3 AND USE_PYPI_Z3)
+    if(APPLE)
+      string(APPEND TILELANG_INSTALL_RPATH ";@loader_path/../../z3/lib;@loader_path/../../z3/bin")
+    else()
+      string(APPEND TILELANG_INSTALL_RPATH ":\$ORIGIN/../../z3/lib")
+    endif()
+  endif()
+endif()
 
-install(
-  TARGETS tvm tvm_runtime tilelang_module tilelang
-  LIBRARY DESTINATION tilelang/lib
-)
+# let libtilelang to search tvm/tvm_runtime in same dir
+set_target_properties(tilelang        PROPERTIES INSTALL_RPATH "${TILELANG_INSTALL_RPATH}" BUILD_WITH_INSTALL_RPATH TRUE)
+set_target_properties(tilelang_module PROPERTIES INSTALL_RPATH "${TILELANG_INSTALL_RPATH}" BUILD_WITH_INSTALL_RPATH TRUE)
+
+# Only set rpath for tvm/tvm_runtime if building from source
+if(TVM_BUILD_FROM_SOURCE)
+  set_target_properties(tvm             PROPERTIES INSTALL_RPATH "${TILELANG_INSTALL_RPATH}")
+  set_target_properties(tvm_runtime     PROPERTIES INSTALL_RPATH "${TILELANG_INSTALL_RPATH}")
+endif()
+
+# Install targets - only install tvm/tvm_runtime if building from source
+if(TVM_BUILD_FROM_SOURCE)
+  install(
+    TARGETS tvm tvm_runtime tilelang_module tilelang
+    LIBRARY DESTINATION tilelang/lib
+  )
+else()
+  install(
+    TARGETS tilelang_module tilelang
+    LIBRARY DESTINATION tilelang/lib
+  )
+endif()

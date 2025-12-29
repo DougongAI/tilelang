@@ -34,10 +34,22 @@ if not os.path.exists(THIRD_PARTY_ROOT):
     # In dev builds, place artifacts under build/lib and point search path there
     # to avoid adding the entire build root to sys.path.
     TL_LIBS = [os.path.join(dev_lib_root, "lib"), os.path.join(dev_lib_root, "tvm")]
-    THIRD_PARTY_ROOT = os.path.join(tl_dev_root, "3rdparty")
-    logger.warning(f"Loading tilelang libs from dev root: {dev_lib_root}")
+    DEV = False
+    THIRD_PARTY_ROOT = os.path.join(TL_ROOT, "3rdparty")
+    if not os.path.exists(THIRD_PARTY_ROOT):
+        DEV = True
+        tl_dev_root = os.path.dirname(TL_ROOT)
 
-assert TL_LIBS and all(os.path.exists(i) for i in TL_LIBS), f"tilelang lib root do not exists: {TL_LIBS}"
+        dev_lib_root = os.path.join(tl_dev_root, "build")
+        # In dev builds, place artifacts under build/lib and point search path there
+        # to avoid adding the entire build root to sys.path.
+        TL_LIBS = [os.path.join(dev_lib_root, "lib"), os.path.join(dev_lib_root, "tvm")]
+        # Filter out non-existent paths (e.g., build/tvm may not exist when using prebuilt TVM)
+        TL_LIBS = [i for i in TL_LIBS if os.path.exists(i)]
+        THIRD_PARTY_ROOT = os.path.join(tl_dev_root, "3rdparty")
+        logger.warning(f"Loading tilelang libs from dev root: {dev_lib_root}")
+
+    assert TL_LIBS and all(os.path.exists(i) for i in TL_LIBS), f"tilelang lib root do not exists: {TL_LIBS}"
 
 for lib in TL_LIBS:
     if lib not in sys.path:
@@ -325,6 +337,13 @@ else:
 # By default, the built TVM-related libraries are stored in TL_LIBS.
 if os.environ.get("TVM_LIBRARY_PATH") is None:
     os.environ["TVM_LIBRARY_PATH"] = env.TVM_LIBRARY_PATH = os.pathsep.join(TL_LIBS)
+else:
+    # If TVM_LIBRARY_PATH is already set (e.g., from env.sh), append TL_LIBS to it
+    existing_path = os.environ["TVM_LIBRARY_PATH"]
+    tl_libs_path = os.pathsep.join(TL_LIBS)
+    if tl_libs_path not in existing_path:
+        os.environ["TVM_LIBRARY_PATH"] = existing_path + os.pathsep + tl_libs_path
+    env.TVM_LIBRARY_PATH = os.environ["TVM_LIBRARY_PATH"]
 
 # Initialize CUTLASS paths
 if os.environ.get("TL_CUTLASS_PATH", None) is None:
