@@ -15,27 +15,62 @@ endif()
 
 set(CMAKE_MODULE_PATH ${CMAKE_MODULE_PATH} ${CMAKE_CURRENT_SOURCE_DIR}/cmake)
 
+# Check if external TVM is specified via CMake variable
+# Note: This check happens before load_tvm.cmake is included, so we check the raw CMake variable
+set(USE_EXTERNAL_TVM FALSE)
+if(DEFINED TVM_SOURCE)
+  get_filename_component(TVM_SOURCE_ABS "${TVM_SOURCE}" ABSOLUTE)
+  get_filename_component(THIRDPARTY_TVM_ABS "${CMAKE_SOURCE_DIR}/3rdparty/tvm" ABSOLUTE)
+  if(NOT "${TVM_SOURCE_ABS}" STREQUAL "${THIRDPARTY_TVM_ABS}")
+    set(USE_EXTERNAL_TVM TRUE)
+    message(STATUS "External TVM detected: ${TVM_SOURCE_ABS}")
+  endif()
+endif()
+
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.gitmodules" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.git")
   find_package(Git QUIET)
   if(Git_FOUND)
-    execute_process(
-      COMMAND ${GIT_EXECUTABLE} submodule update --init --recursive
-      WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-      RESULT_VARIABLE TILELANG_GIT_SUBMODULE_RESULT
-    )
-    if(NOT TILELANG_GIT_SUBMODULE_RESULT EQUAL 0)
-      message(
-        FATAL_ERROR
-          "Failed to initialize git submodules. Please run "
-          "`git submodule update --init --recursive` and re-run CMake."
+    if(USE_EXTERNAL_TVM)
+      message(STATUS "External TVM specified, skipping 3rdparty/tvm submodule initialization")
+      # Initialize other submodules but skip 3rdparty/tvm
+      # First init all submodules
+      execute_process(
+        COMMAND ${GIT_EXECUTABLE} submodule init
+        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+        RESULT_VARIABLE TILELANG_GIT_SUBMODULE_INIT_RESULT
       )
+      # Then update all except 3rdparty/tvm
+      execute_process(
+        COMMAND ${GIT_EXECUTABLE} submodule update --recursive 3rdparty/cutlass
+        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+        RESULT_VARIABLE TILELANG_GIT_SUBMODULE_RESULT
+        ERROR_QUIET
+      )
+      message(STATUS "Other submodules initialized (3rdparty/tvm skipped)")
+    else()
+      execute_process(
+        COMMAND ${GIT_EXECUTABLE} submodule update --init --recursive
+        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+        RESULT_VARIABLE TILELANG_GIT_SUBMODULE_RESULT
+      )
+      if(NOT TILELANG_GIT_SUBMODULE_RESULT EQUAL 0)
+        message(
+          FATAL_ERROR
+            "Failed to initialize git submodules. Please run "
+            "`git submodule update --init --recursive` and re-run CMake."
+        )
+      endif()
     endif()
   else()
-    message(
-      FATAL_ERROR
-        "Git is required to initialize TileLang submodules. "
-        "Please install git or fetch the submodules manually."
-    )
+    if(NOT USE_EXTERNAL_TVM)
+      message(
+        FATAL_ERROR
+          "Git is required to initialize TileLang submodules. "
+          "Please install git or fetch the submodules manually."
+      )
+    else()
+      message(WARNING "Git not found, but external TVM specified. Skipping submodule initialization.")
+    endif()
   endif()
 endif()
 
@@ -235,28 +270,94 @@ if(USE_Z3 AND USE_PYPI_Z3)
 endif()
 
 # Include tvm after configs have been populated
-if(TVM_BUILD_FROM_SOURCE)
-  add_subdirectory(${TVM_SOURCE} tvm EXCLUDE_FROM_ALL)
-  # Resolve compile warnings in tvm
-  add_compile_definitions(DMLC_USE_LOGGING_LIBRARY=<tvm/runtime/logging.h>)
-else()
+if(TVM_USE_PREBUILT)
   # Use prebuilt TVM libraries
-  message(STATUS "Using prebuilt TVM libraries from ${TVM_ROOT}/build")
+  message(STATUS "Linking against prebuilt TVM libraries")
   
-  # Create imported targets for prebuilt TVM
-  # Note: libtvm.so and libtvm_runtime.so are in build/, not build/lib/
-  add_library(tvm SHARED IMPORTED)
+  # Find prebuilt TVM libraries (check both .so and .a)
+  find_library(TVM_LIB 
+    NAMES tvm libtvm
+    PATHS ${TVM_BUILD_DIR} 
+    NO_DEFAULT_PATH
+    NO_CMAKE_PATH
+    NO_CMAKE_ENVIRONMENT_PATH
+  )
+  find_library(TVM_RUNTIME_LIB 
+    NAMES tvm_runtime libtvm_runtime
+    PATHS ${TVM_BUILD_DIR}
+    NO_DEFAULT_PATH
+    NO_CMAKE_PATH
+    NO_CMAKE_ENVIRONMENT_PATH
+  )
+  find_library(TVM_FFI_LIB 
+    NAMES tvm_ffi libtvm_ffi
+    PATHS ${TVM_BUILD_DIR}
+    NO_DEFAULT_PATH
+    NO_CMAKE_PATH
+    NO_CMAKE_ENVIRONMENT_PATH
+  )
+  
+  # Fallback: try direct file paths
+  if(NOT TVM_LIB)
+    if(EXISTS ${TVM_BUILD_DIR}/libtvm.so)
+      set(TVM_LIB ${TVM_BUILD_DIR}/libtvm.so)
+    endif()
+  endif()
+  if(NOT TVM_RUNTIME_LIB)
+    if(EXISTS ${TVM_BUILD_DIR}/libtvm_runtime.so)
+      set(TVM_RUNTIME_LIB ${TVM_BUILD_DIR}/libtvm_runtime.so)
+    endif()
+  endif()
+  if(NOT TVM_FFI_LIB)
+    if(EXISTS ${TVM_BUILD_DIR}/libtvm_ffi.so)
+      set(TVM_FFI_LIB ${TVM_BUILD_DIR}/libtvm_ffi.so)
+    endif()
+  endif()
+  
+  if(NOT TVM_LIB OR NOT TVM_RUNTIME_LIB)
+    message(FATAL_ERROR "Prebuilt TVM libraries not found in ${TVM_BUILD_DIR}")
+    message(FATAL_ERROR "  Looking for: libtvm.so, libtvm_runtime.so")
+    message(FATAL_ERROR "  Found files:")
+    execute_process(COMMAND find ${TVM_BUILD_DIR} -name "libtvm*.so" -type f 
+      OUTPUT_VARIABLE FOUND_LIBS
+      ERROR_QUIET
+    )
+    message(FATAL_ERROR "${FOUND_LIBS}")
+  endif()
+  
+  # Create IMPORTED targets for prebuilt libraries
+  add_library(tvm SHARED IMPORTED GLOBAL)
   set_target_properties(tvm PROPERTIES
-    IMPORTED_LOCATION ${TVM_ROOT}/build/libtvm.so
+    IMPORTED_LOCATION ${TVM_LIB}
     INTERFACE_INCLUDE_DIRECTORIES "${TVM_INCLUDES}"
   )
   
-  add_library(tvm_runtime SHARED IMPORTED)
+  add_library(tvm_runtime SHARED IMPORTED GLOBAL)
   set_target_properties(tvm_runtime PROPERTIES
-    IMPORTED_LOCATION ${TVM_ROOT}/build/libtvm_runtime.so
+    IMPORTED_LOCATION ${TVM_RUNTIME_LIB}
     INTERFACE_INCLUDE_DIRECTORIES "${TVM_INCLUDES}"
   )
+  
+  if(TVM_FFI_LIB)
+    add_library(tvm_ffi_shared SHARED IMPORTED GLOBAL)
+    set_target_properties(tvm_ffi_shared PROPERTIES
+      IMPORTED_LOCATION ${TVM_FFI_LIB}
+    )
+  endif()
+  
+  message(STATUS "Found prebuilt TVM libraries:")
+  message(STATUS "  libtvm: ${TVM_LIB}")
+  message(STATUS "  libtvm_runtime: ${TVM_RUNTIME_LIB}")
+  if(TVM_FFI_LIB)
+    message(STATUS "  libtvm_ffi: ${TVM_FFI_LIB}")
+  endif()
+else()
+  # Build TVM from source
+  add_subdirectory(${TVM_SOURCE} tvm EXCLUDE_FROM_ALL)
 endif()
+
+# Resolve compile warnings in tvm
+add_compile_definitions(DMLC_USE_LOGGING_LIBRARY=<tvm/runtime/logging.h>)
 
 # Create TileLang object library
 add_library(tilelang_objs OBJECT ${TILE_LANG_SRCS})
@@ -291,6 +392,25 @@ else()
   elseif(EXISTS ${TVM_ROOT}/build/libtvm_ffi.so)
     target_link_libraries(tilelang PUBLIC ${TVM_ROOT}/build/libtvm_ffi.so)
     target_link_libraries(tilelang_module PUBLIC ${TVM_ROOT}/build/libtvm_ffi.so)
+  endif()
+endif()
+
+# Link CUDA libraries if CUDA is enabled
+if(USE_CUDA)
+  target_link_libraries(tilelang_module PUBLIC CUDA::cudart)
+  target_link_libraries(tilelang PUBLIC CUDA::cudart)
+  # cuTensorMapEncodeIm2col is part of CUDA Driver API, link libcuda
+  find_library(CUDA_LIB cuda PATHS ${CUDAToolkit_LIBRARY_DIR} NO_DEFAULT_PATH)
+  if(CUDA_LIB)
+    target_link_libraries(tilelang_module PUBLIC ${CUDA_LIB})
+    target_link_libraries(tilelang PUBLIC ${CUDA_LIB})
+  else()
+    # Fallback: try common CUDA library paths
+    find_library(CUDA_LIB cuda PATHS /usr/local/cuda/lib64 /usr/lib/x86_64-linux-gnu)
+    if(CUDA_LIB)
+      target_link_libraries(tilelang_module PUBLIC ${CUDA_LIB})
+      target_link_libraries(tilelang PUBLIC ${CUDA_LIB})
+    endif()
   endif()
 endif()
 
@@ -339,7 +459,7 @@ install(TARGETS tilelang_cython_wrapper
         ARCHIVE DESTINATION tilelang/lib)
 
 # add python z3 lib path to rpath for running tests and dev in current folder
-if(USE_Z3 AND USE_PYPI_Z3 AND TVM_BUILD_FROM_SOURCE)
+if(USE_Z3 AND USE_PYPI_Z3 AND NOT TVM_USE_PREBUILT)
   set_property(TARGET tvm APPEND PROPERTY BUILD_RPATH ${Python3_SITELIB}/z3/lib)
   set_property(TARGET tvm APPEND PROPERTY BUILD_RPATH ${Python3_SITELIB}/z3/bin)
 endif()
@@ -358,47 +478,25 @@ elseif(UNIX)
   endif()
 endif()
 
-# If using prebuilt TVM, use absolute paths in RPATH for better reliability
-if(NOT TVM_BUILD_FROM_SOURCE AND DEFINED TVM_ROOT)
-  if(APPLE)
-    set(TILELANG_INSTALL_RPATH "${TVM_ROOT}/build;${TVM_ROOT}/build/lib")
-  else()
-    set(TILELANG_INSTALL_RPATH "${TVM_ROOT}/build:${TVM_ROOT}/build/lib")
-  endif()
-  # Also add relative paths for tvm_ffi and z3 if needed
-  if(APPLE)
-    string(APPEND TILELANG_INSTALL_RPATH ";@loader_path/../../tvm_ffi/lib")
-  else()
-    string(APPEND TILELANG_INSTALL_RPATH ":\$ORIGIN/../../tvm_ffi/lib")
-  endif()
-  if(USE_Z3 AND USE_PYPI_Z3)
-    if(APPLE)
-      string(APPEND TILELANG_INSTALL_RPATH ";@loader_path/../../z3/lib;@loader_path/../../z3/bin")
-    else()
-      string(APPEND TILELANG_INSTALL_RPATH ":\$ORIGIN/../../z3/lib")
-    endif()
-  endif()
-endif()
-
 # let libtilelang to search tvm/tvm_runtime in same dir
-set_target_properties(tilelang        PROPERTIES INSTALL_RPATH "${TILELANG_INSTALL_RPATH}" BUILD_WITH_INSTALL_RPATH TRUE)
-set_target_properties(tilelang_module PROPERTIES INSTALL_RPATH "${TILELANG_INSTALL_RPATH}" BUILD_WITH_INSTALL_RPATH TRUE)
-
-# Only set rpath for tvm/tvm_runtime if building from source
-if(TVM_BUILD_FROM_SOURCE)
+set_target_properties(tilelang        PROPERTIES INSTALL_RPATH "${TILELANG_INSTALL_RPATH}")
+set_target_properties(tilelang_module PROPERTIES INSTALL_RPATH "${TILELANG_INSTALL_RPATH}")
+if(NOT TVM_USE_PREBUILT)
   set_target_properties(tvm             PROPERTIES INSTALL_RPATH "${TILELANG_INSTALL_RPATH}")
   set_target_properties(tvm_runtime     PROPERTIES INSTALL_RPATH "${TILELANG_INSTALL_RPATH}")
 endif()
 
-# Install targets - only install tvm/tvm_runtime if building from source
-if(TVM_BUILD_FROM_SOURCE)
+if(TVM_USE_PREBUILT)
+  # Skip installing prebuilt TVM libraries (they're already installed elsewhere)
   install(
-    TARGETS tvm tvm_runtime tilelang_module tilelang
+    TARGETS tilelang_module tilelang
     LIBRARY DESTINATION tilelang/lib
+    RUNTIME DESTINATION tilelang/lib
+    ARCHIVE DESTINATION tilelang/lib
   )
 else()
   install(
-    TARGETS tilelang_module tilelang
+    TARGETS tvm tvm_runtime tilelang_module tilelang
     LIBRARY DESTINATION tilelang/lib
   )
 endif()

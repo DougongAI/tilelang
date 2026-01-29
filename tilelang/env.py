@@ -33,12 +33,13 @@ if not os.path.exists(THIRD_PARTY_ROOT):
     dev_lib_root = os.path.join(tl_dev_root, "build")
     # In dev builds, place artifacts under build/lib and point search path there
     # to avoid adding the entire build root to sys.path.
-    TL_LIBS = [os.path.join(dev_lib_root, "lib"), os.path.join(dev_lib_root, "tvm")]
-    DEV = False
-    THIRD_PARTY_ROOT = os.path.join(TL_ROOT, "3rdparty")
-    if not os.path.exists(THIRD_PARTY_ROOT):
-        DEV = True
-        tl_dev_root = os.path.dirname(TL_ROOT)
+    TL_LIBS = [os.path.join(dev_lib_root, "lib")]
+    # Only add build/tvm if it exists (it won't exist when using prebuilt TVM)
+    tvm_build_path = os.path.join(dev_lib_root, "tvm")
+    if os.path.exists(tvm_build_path):
+        TL_LIBS.append(tvm_build_path)
+    THIRD_PARTY_ROOT = os.path.join(tl_dev_root, "3rdparty")
+    logger.warning(f"Loading tilelang libs from dev root: {dev_lib_root}")
 
         dev_lib_root = os.path.join(tl_dev_root, "build")
         # In dev builds, place artifacts under build/lib and point search path there
@@ -329,8 +330,43 @@ def prepend_pythonpath(path):
 if env.TVM_IMPORT_PYTHON_PATH is not None:
     prepend_pythonpath(env.TVM_IMPORT_PYTHON_PATH)
 else:
-    tvm_path = os.path.join(THIRD_PARTY_ROOT, "tvm", "python")
-    assert os.path.exists(tvm_path), tvm_path
+    # Try multiple possible TVM Python paths. Prefer paths derived from runtime
+    # environment variables such as TVM_BUILD_DIR (set by -DTVM_BUILD_DIR) or TVM_SOURCE.
+    tvm_paths = []
+    tvm_paths.append(os.path.join(THIRD_PARTY_ROOT, "tvm", "python"))
+    tvm_build_dir = os.environ.get("TVM_BUILD_DIR")
+    if tvm_build_dir:
+        tvm_src = os.path.dirname(os.path.abspath(tvm_build_dir))
+        tvm_paths.append(os.path.join(tvm_src, "python"))
+
+    if os.environ.get("TVM_SOURCE"):
+        tvm_paths.append(os.path.join(os.environ["TVM_SOURCE"], "python"))
+    tvm_paths.append(os.path.join(os.path.dirname(TL_ROOT), "tvm", "python"))
+    tvm_paths.append(os.path.join("/", "root", "dougong", "tvm", "python"))
+
+    # Also allow TVM_ROOT env var to take highest priority
+    if os.environ.get("TVM_ROOT"):
+        tvm_paths.insert(0, os.path.join(os.environ["TVM_ROOT"], "python"))
+
+    tvm_path = None
+    for path in tvm_paths:
+        if os.path.exists(path):
+            tvm_path = path
+            break
+
+    if tvm_path is None:
+        # Fallback: try to find TVM in PYTHONPATH
+        for path in sys.path:
+            if "tvm" in path.lower() and os.path.exists(os.path.join(path, "tvm", "__init__.py")):
+                tvm_path = path
+                break
+
+    if tvm_path is None:
+        raise RuntimeError(
+            f"TVM Python module not found. Tried paths: {tvm_paths}\n"
+            f"Please set TVM_IMPORT_PYTHON_PATH or export TVM_BUILD_DIR/TVM_SOURCE to point to your TVM build."
+        )
+
     if tvm_path not in sys.path:
         prepend_pythonpath(tvm_path)
         env.TVM_IMPORT_PYTHON_PATH = tvm_path
