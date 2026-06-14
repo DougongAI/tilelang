@@ -91,7 +91,7 @@ jobs:
           path: regression_result.png
 
       - name: Post test results as PR comment
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           script: |
